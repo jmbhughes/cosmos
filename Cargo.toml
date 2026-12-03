@@ -1,11 +1,20 @@
 [package]
 name = "cosmos"
-version = "0.1.0"
-edition = "2021"
-
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.97.1"
+description = "A cellular automata simulator with an interactive Bevy viewer"
+license-file = "LICENSE"
 
 [dependencies]
-bevy = "0.10.1"
-ndarray = "0.15.6"
-ndarray-conv = "0.2.0"
+bevy = { version = "0.20.1", default-features = false, features = ["2d", "ui"] }
+clap = { version = "4.6.10", features = ["derive"] }
+gif = "0.14.2"
+ndarray = "0.17.2"
+
+# Bevy is slow in debug builds; optimise dependencies even in dev.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev]
+opt-level = 1
