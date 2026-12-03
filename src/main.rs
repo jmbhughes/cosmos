@@ -1,114 +1,196 @@
-mod uw;
+use std::fs::File;
+use std::io::BufWriter;
+use std::path::PathBuf;
 
-use std::cmp;
-use std::cell;
-use std::time::Duration;
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use bevy::{prelude::*, 
-    sprite::MaterialMesh2dBundle,
-    window::{CursorGrabMode, PresentMode, WindowLevel}};
+use cosmos::characterize;
+use cosmos::gif_export::{GifOptions, export_gif};
+use cosmos::rules::{Rule, RuleCA};
+use cosmos::uw::AdvancedUlamWarburtonCA;
+use cosmos::{Automaton, Seed};
 
-const PIXELS_PER_SIDE: usize = 5;
-const ACTIVE_COLOR: Color = Color::rgb(0.25, 0.25, 0.75);
-const DEAD_COLOR: Color = Color::rgb(0.1, 0.1, 0.1);
-const NUM_ROWS: usize = 200;
-const NUM_COLS: usize = 200;
-const SPEED_MILLIS: u64 = 100;
+mod viewer;
 
-
-fn main() {
-    let mut ca = uw::AdvancedUlamWarburtonCA::new(NUM_ROWS, NUM_COLS, 5, 1);
-    ca.set(99, 99);
-    ca.set(100, 99);
-    ca.set(98, 99);
-    ca.set(99, 100);
-    ca.set(99, 98);
-
-    let window_size: f32 = (cmp::max(NUM_ROWS, NUM_COLS) * PIXELS_PER_SIDE) as f32;
-
-    App::new()
-        .add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window {
-                title: "Cosmos".into(),
-                resolution: (window_size, window_size).into(),
-                ..default()
-            }),
-            ..default()
-        }))
-        .add_startup_system(setup)
-        .insert_resource(ca)
-        .insert_resource(UpdateTimer { timer: Timer::new(Duration::from_millis(SPEED_MILLIS), TimerMode::Repeating)})
-        .add_system(visualize)
-        .add_system(step_ca)
-        .run();
+/// A cellular automata simulator.
+///
+/// With no subcommand, opens the interactive viewer on the advanced
+/// Ulam-Warburton automaton.
+#[derive(Parser, Debug)]
+#[command(version, about)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
 }
 
-#[derive(Resource)]
-struct UpdateTimer {
-    timer: Timer,
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Open the interactive viewer.
+    View(ViewArgs),
+    /// Run an automaton and write an animated GIF.
+    Gif(GifArgs),
+    /// Count on cells over time for many wait/death combinations of the advanced UW automaton.
+    Characterize(CharacterizeArgs),
 }
 
-fn step_ca(mut ca: ResMut<uw::AdvancedUlamWarburtonCA>, 
-    mut update_timer: ResMut<UpdateTimer>,
-    time: Res<Time>,
-) {
-    // tick the timer
-    update_timer.timer.tick(time.delta());
-
-    if update_timer.timer.finished() {
-        ca.step();
-    }
+#[derive(Args, Debug, Clone)]
+struct AutomatonArgs {
+    /// A rule string such as B3/S23 (Life) or B2/S/C3 (Brian's Brain). When
+    /// omitted, the advanced Ulam-Warburton automaton is used.
+    #[arg(long)]
+    rule: Option<Rule>,
+    /// Advanced UW: generations a cell must wait after dying before it can turn on again.
+    #[arg(long, default_value_t = 5)]
+    wait: usize,
+    /// Advanced UW: generations a cell stays on before it dies.
+    #[arg(long, default_value_t = 1)]
+    death: usize,
+    /// The starting pattern.
+    #[arg(long, value_enum, default_value_t = SeedKind::Plus)]
+    seed: SeedKind,
+    /// Side length of the square of random cells for `--seed random`.
+    #[arg(long, default_value_t = 64)]
+    random_size: u32,
+    /// Fraction of cells on for `--seed random`.
+    #[arg(long, default_value_t = 0.35)]
+    density: f64,
+    /// Random number seed for `--seed random`.
+    #[arg(long, default_value_t = 1)]
+    rng_seed: u64,
 }
 
-#[derive(Component)]
-pub struct Cell {
-    pub i: usize,
-    pub j: usize
+#[derive(ValueEnum, Clone, Copy, Debug)]
+enum SeedKind {
+    Dot,
+    Plus,
+    Glider,
+    RPentomino,
+    Random,
 }
 
-fn visualize(    
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<ColorMaterial>>,
-    mut ca: ResMut<uw::AdvancedUlamWarburtonCA>,
-    mut cell_query: Query<(&Cell, &mut Sprite,  &Transform)>,
-) {
-    for (cell, mut sprite, transform) in cell_query.iter_mut() {
-        let i: usize = cell.i;
-        let j: usize = cell.j;
-        let color = match ca.get(i, j) {
-            1 => ACTIVE_COLOR,
-            _ => DEAD_COLOR
-        };
-        sprite.color.set_r(color.r());
-        sprite.color.set_g(color.g());
-        sprite.color.set_b(color.b());
-    }
-}
-
-
-fn setup(
-    mut commands: Commands
-) {
-    commands.spawn(Camera2dBundle::default());
-
-    for i in 0..NUM_ROWS {
-        for j in 0..NUM_COLS {
-            commands.spawn((
-                Cell{i: i, j: j},
-                SpriteBundle {
-                sprite: Sprite {
-                    color: DEAD_COLOR,
-                    custom_size: Some(Vec2::new(PIXELS_PER_SIDE as f32, PIXELS_PER_SIDE as f32)),
-                    ..default()
-                },
-                transform: Transform::from_translation(Vec3::new(
-                    i as f32 * PIXELS_PER_SIDE as f32 - ((NUM_ROWS * PIXELS_PER_SIDE) as f32 / 2.0), 
-                    j as f32 * PIXELS_PER_SIDE as f32 - ((NUM_COLS * PIXELS_PER_SIDE) as f32 / 2.0),
-                    0.)),
-                ..default()
-            }));
+impl AutomatonArgs {
+    fn seed(&self) -> Seed {
+        match self.seed {
+            SeedKind::Dot => Seed::Dot,
+            SeedKind::Plus => Seed::Plus,
+            SeedKind::Glider => Seed::Glider,
+            SeedKind::RPentomino => Seed::RPentomino,
+            SeedKind::Random => Seed::Random {
+                size: self.random_size,
+                density: self.density,
+                rng_seed: self.rng_seed,
+            },
         }
     }
+
+    /// Builds the automaton with its starting pattern planted.
+    fn build(&self) -> Box<dyn Automaton> {
+        let mut automaton: Box<dyn Automaton> = match &self.rule {
+            Some(rule) => Box::new(RuleCA::new(rule.clone())),
+            None => Box::new(AdvancedUlamWarburtonCA::new(self.wait, self.death)),
+        };
+        self.seed().plant(automaton.as_mut());
+        automaton
+    }
 }
 
+#[derive(Args, Debug)]
+struct ViewArgs {
+    #[command(flatten)]
+    automaton: AutomatonArgs,
+    /// Milliseconds between generations.
+    #[arg(long, default_value_t = 100)]
+    speed_ms: u64,
+}
+
+#[derive(Args, Debug)]
+struct GifArgs {
+    #[command(flatten)]
+    automaton: AutomatonArgs,
+    /// Where to write the GIF.
+    #[arg(short, long, default_value = "cosmos.gif")]
+    out: PathBuf,
+    /// Number of generations to run.
+    #[arg(long, default_value_t = 100)]
+    steps: usize,
+    /// Pixels per cell side.
+    #[arg(long, default_value_t = 4)]
+    scale: u32,
+    /// Milliseconds each frame is shown.
+    #[arg(long, default_value_t = 80)]
+    delay_ms: u32,
+    /// Only draw cells within this many cells of the origin, instead of the whole pattern.
+    #[arg(long)]
+    radius: Option<i64>,
+}
+
+#[derive(Args, Debug)]
+struct CharacterizeArgs {
+    /// Largest wait time to try (starting from 0).
+    #[arg(long, default_value_t = 6)]
+    max_wait: usize,
+    /// Largest death time to try (starting from 1).
+    #[arg(long, default_value_t = 6)]
+    max_death: usize,
+    /// Generations to run each combination for.
+    #[arg(long, default_value_t = 256)]
+    steps: usize,
+    /// Write the full population history to this CSV file.
+    #[arg(long)]
+    csv: Option<PathBuf>,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // With no subcommand, behave like `cosmos view` with default options.
+    let command = match Cli::parse().command {
+        Some(command) => command,
+        None => Cli::parse_from(["cosmos", "view"])
+            .command
+            .expect("view was given"),
+    };
+    match command {
+        Command::View(args) => {
+            let automaton_args = args.automaton.clone();
+            viewer::run(
+                automaton_args.build(),
+                Box::new(move || automaton_args.build()),
+                args.speed_ms,
+            );
+        }
+        Command::Gif(args) => {
+            let mut automaton = args.automaton.build();
+            let options = GifOptions {
+                scale: args.scale,
+                frame_delay_ms: args.delay_ms,
+                view: args.radius.map(|r| cosmos::grid::Bounds {
+                    min_x: -r,
+                    min_y: -r,
+                    max_x: r,
+                    max_y: r,
+                }),
+                ..Default::default()
+            };
+            export_gif(automaton.as_mut(), args.steps, &args.out, options)?;
+            println!(
+                "Wrote {} generations of {} to {}",
+                args.steps + 1,
+                automaton.name(),
+                args.out.display()
+            );
+        }
+        Command::Characterize(args) => {
+            let series = characterize::sweep(
+                0..=args.max_wait,
+                1..=args.max_death,
+                args.steps,
+                Seed::Plus,
+            );
+            if let Some(path) = &args.csv {
+                characterize::write_csv(&series, BufWriter::new(File::create(path)?))?;
+                eprintln!("Wrote population history to {}", path.display());
+            }
+            println!("{}", characterize::summary_table(&series));
+        }
+    }
+    Ok(())
+}
